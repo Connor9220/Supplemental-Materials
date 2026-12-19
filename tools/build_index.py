@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -78,6 +79,36 @@ def _links(path: Path) -> dict:
     return {"parent": parent, "models": models}
 
 
+def _git(*args: str) -> bytes:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=True).stdout
+
+
+def _history(rel: str, current: str) -> list[dict]:
+    """Return the SHA-256 of each earlier version of a file and the commit it was in,
+    oldest first, following the file through renames.
+
+    A consumer that finds one of them installed knows that it is an old version, which it
+    can update, and not a copy changed by the user. Needs the full git history.
+    """
+    found: list[dict] = []
+    seen = {current}
+    try:
+        log = _git("log", "--follow", "--format=%H", "--name-only", "-z", "--", rel).decode()
+    except (OSError, subprocess.CalledProcessError):
+        return found
+    # With -z, each commit is its hash and the file's name there, each ended by a NUL.
+    tokens = [t.strip("\n") for t in log.split("\0") if t.strip("\n")]
+    for commit, name in reversed(list(zip(tokens[::2], tokens[1::2]))):
+        try:
+            digest = hashlib.sha256(_git("show", f"{commit}:{name}")).hexdigest()
+        except subprocess.CalledProcessError:
+            continue
+        if digest not in seen:
+            seen.add(digest)
+            found.append({"sha256": digest, "commit": commit})
+    return found
+
+
 def _item(path: Path, kind: str) -> dict:
     raw = path.read_bytes()
     meta = _general(path)
@@ -95,6 +126,7 @@ def _item(path: Path, kind: str) -> dict:
     }
     if kind == "material":
         item.update(_links(path))
+    item["history"] = _history(rel, item["sha256"])
     return item
 
 
